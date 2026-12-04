@@ -1,0 +1,99 @@
+name: Release APKs
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :crypto:test :app:testDebugUnitTest --stacktrace
+
+      - name: Build Debug & Release APKs
+        run: ./gradlew :app:assembleDebug :app:assembleRelease --stacktrace
+
+      - name: Package & sign release APKs
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASS }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASS: ${{ secrets.RELEASE_KEY_PASS }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+
+          mkdir -p release-assets
+          cp app/build/outputs/apk/debug/app-debug.apk "release-assets/YourSecrets-${TAG}-debug.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "release-assets/YourSecrets-${TAG}-release-unsigned.apk"
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "${APKSIGNER}" ]; then
+            echo "apksigner not found under ANDROID_HOME=${ANDROID_HOME}"
+            exit 1
+          fi
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64}" ]; then
+            echo "${RELEASE_KEYSTORE_BASE64}" | base64 -d > release.jks
+            "${APKSIGNER}" sign \
+              --ks release.jks \
+              --ks-pass "pass:${RELEASE_KEYSTORE_PASS}" \
+              --ks-key-alias "${RELEASE_KEY_ALIAS}" \
+              --key-pass "pass:${RELEASE_KEY_PASS}" \
+              --out "release-assets/YourSecrets-${TAG}-release.apk" \
+              app/build/outputs/apk/release/app-release-unsigned.apk
+            rm -f release.jks
+          else
+            # Generate an ephemeral self-signed keystore so the R8-minified APK is immediately sideloadable
+            keytool -genkeypair -v \
+              -keystore ephemeral.p12 -storetype PKCS12 \
+              -storepass yoursecrets-ci -keypass yoursecrets-ci \
+              -alias yoursecrets -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=YourSecrets Community Build, O=YourSecrets"
+            "${APKSIGNER}" sign \
+              --ks ephemeral.p12 \
+              --ks-pass pass:yoursecrets-ci \
+              --ks-key-alias yoursecrets \
+              --key-pass pass:yoursecrets-ci \
+              --out "release-assets/YourSecrets-${TAG}-release.apk" \
+              app/build/outputs/apk/release/app-release-unsigned.apk
+            rm -f ephemeral.p12
+          fi
+
+          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+          name: "YourSecrets ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
